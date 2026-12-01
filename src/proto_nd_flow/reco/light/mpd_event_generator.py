@@ -27,6 +27,8 @@ class LightMPDEventGenerator(H5FlowGenerator):
          - ``sn_table`` : ``list`` of ``int``, optional, serial number of each ADC (determines order of the ADCs in the output data type,
             if not give order like in data file)
          - ``rwm_channel`` : ``[int,int]``, optional, RWM channel
+         - ``max_tai_spread_ns`` : ``int``, optional, largest spread of the board times within an event for
+            ``board_time_ok`` [ns] (default = 32, i.e. two 16 ns ticks)
 
 
         Generates a lightweight "event" dataset along with a dataset containing
@@ -64,6 +66,11 @@ class LightMPDEventGenerator(H5FlowGenerator):
             tai_ns      u8(n_adcs,n_channels),  time since PPS [ns]
             wvfm_valid  u1(n_adcs,n_channels),  boolean indicator if channel is present in event
             trig_type   u1                      trigger type 0:threshold 1: beam
+            n_dev       u1                      number of boards in the event (raw event header)
+            time_flag   u1(n_adcs,)             per-board time flag from the raw time block (0 if the board is missing)
+            tai_spread_ns u4                    max - min of tai_ns over the boards present [ns] (normally 0 or 16)
+            board_time_ok u1                    1 if all n_adcs boards are present (n_dev == n_adcs) and
+                                                tai_spread_ns <= max_tai_spread_ns
 
         ``wvfm`` datatype::
 
@@ -81,7 +88,8 @@ class LightMPDEventGenerator(H5FlowGenerator):
         utime_ms_window = 1000,
         tai_ns_window = 1000,
         rwm_channel = [],
-        rwm_threshold = 10000
+        rwm_threshold = 10000,
+        max_tai_spread_ns = 32
         )
 
     def event_dtype(self): return np.dtype([
@@ -92,7 +100,11 @@ class LightMPDEventGenerator(H5FlowGenerator):
         ('utime_ms', 'u8', (self.n_adcs,)),  # unix time [ms since epoch]
         ('tai_ns', 'u8', (self.n_adcs,)),  # time since PPS [ns]
         ('wvfm_valid', 'u1', (self.n_adcs, self.n_channels)),  # boolean, 1 if channel present in event
-        ('trig_type', 'u1') #trigger type 0:threshold 1: beam
+        ('trig_type', 'u1'), #trigger type 0:threshold 1: beam
+        ('n_dev', 'u1'),  # number of boards in the event (raw event header)
+        ('time_flag', 'u1', (self.n_adcs,)),  # per-board time flag from the raw data (0 if board missing)
+        ('tai_spread_ns', 'u4'),  # max - min of tai_ns over the boards present [ns]
+        ('board_time_ok', 'u1')  # 1 if all boards present and tai_spread_ns <= max_tai_spread_ns
         ])
 
     def wvfm_dtype(self): return np.dtype([
@@ -208,6 +220,7 @@ class LightMPDEventGenerator(H5FlowGenerator):
                 device = np.array([events['device'][index] for index in self.valid_adc_index])
                 time = np.array([events['time'][index] for index in self.valid_adc_index])
                 event_arr[ievent]['event'] = event['event'][0]
+                event_arr[ievent]['n_dev'] = event['n_dev'][0]
                 for iadc, sn in enumerate(self.sn_table):
                     data_index = np.where(device["serial"] == sn)[0]
                     if len(data_index):
@@ -217,6 +230,7 @@ class LightMPDEventGenerator(H5FlowGenerator):
                         # integer arithmetic: tai_s * 1e9 in float64 is rounded to 256 ns steps at ~1.8e18 ns
                         event_arr[ievent]['tai_ns'][iadc] = (np.uint64(time[data_index.item()]['tai_s'][0]) * np.uint64(1_000_000_000)
                                                              + np.uint64(time[data_index.item()]['tai_ns'][0]))
+                        event_arr[ievent]['time_flag'][iadc] = time[data_index.item()]['flag'][0]
                         event_arr[ievent]['wvfm_valid'][iadc, channels] = True
                         wvfm_arr[ievent]['samples'][iadc, channels] = data[data_index.item()]['voltage']
                         # Check for clipping (ADC saturation at max value ~32764)
@@ -227,6 +241,15 @@ class LightMPDEventGenerator(H5FlowGenerator):
             # apply different clock frequency (only if != 1: the float multiplication would round tai_ns to 256 ns again)
             if self.clock_timestamp_factor != 1:
                 event_arr['tai_ns'] = (event_arr['tai_ns'] * self.clock_timestamp_factor).astype(event_arr.dtype['tai_ns'].base)
+
+            # consistency of the boards within each event: spread of the board times (boards present: sn != 0)
+            present = event_arr['sn'] != 0
+            t = event_arr['tai_ns'].astype(np.int64)
+            t_max = np.where(present, t, np.iinfo(np.int64).min).max(axis=-1)
+            t_min = np.where(present, t, np.iinfo(np.int64).max).min(axis=-1)
+            event_arr['tai_spread_ns'] = np.where(present.any(axis=-1), t_max - t_min, 0).clip(0, np.iinfo(np.uint32).max)
+            event_arr['board_time_ok'] = ((event_arr['n_dev'] == self.n_adcs) & present.all(axis=-1)
+                                          & (event_arr['tai_spread_ns'] <= self.max_tai_spread_ns)).astype(int)
 
             # mask off any totally empty events
             mask = np.any(event_arr['wvfm_valid'], axis=(-1,-2))
