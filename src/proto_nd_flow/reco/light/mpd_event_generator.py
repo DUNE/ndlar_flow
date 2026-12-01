@@ -240,9 +240,12 @@ class LightMPDEventGenerator(H5FlowGenerator):
             event_arr = np.empty((0,), dtype=self.event_dtype)
             wvfm_arr = np.empty((0,), dtype=self.wvfm_dtype)
 
-        # tag beam events using RWM
+        # tag beam events using the RWM: peak-to-peak of the RWM waveform above rwm_threshold, independent of the
+        # pulse polarity (the Run 3 RWM pulse is negative: baseline ~ -2100 ADC, pulses down to ~ -32300 ADC).
+        # Cast to int32 first: the peak-to-peak of int16 samples can exceed the int16 range and wrap around.
         if self.rwm_channel != []:
-            event_arr['trig_type'] = np.ptp(wvfm_arr["samples"][:,*self.rwm_channel,:] > self.rwm_threshold, axis = -1).astype(int)
+            rwm_wvfm = wvfm_arr["samples"][:, *self.rwm_channel, :].astype(np.int32)
+            event_arr['trig_type'] = (np.ptp(rwm_wvfm, axis=-1) > self.rwm_threshold).astype(int)
 
         # write event to file
         event_slice = self.data_manager.reserve_data(self.event_dset_name, len(event_arr))
