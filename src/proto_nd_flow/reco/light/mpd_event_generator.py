@@ -214,7 +214,9 @@ class LightMPDEventGenerator(H5FlowGenerator):
                         channels = data[data_index.item()]['channel']
                         event_arr[ievent]['sn'][iadc] = device[data_index.item()]['serial'][0]
                         event_arr[ievent]['utime_ms'][iadc] = event['unix_ms'][0]
-                        event_arr[ievent]['tai_ns'][iadc] = time[data_index.item()]['tai_s'][0]*1e9 + time[data_index.item()]['tai_ns'][0]
+                        # integer arithmetic: tai_s * 1e9 in float64 is rounded to 256 ns steps at ~1.8e18 ns
+                        event_arr[ievent]['tai_ns'][iadc] = (np.uint64(time[data_index.item()]['tai_s'][0]) * np.uint64(1_000_000_000)
+                                                             + np.uint64(time[data_index.item()]['tai_ns'][0]))
                         event_arr[ievent]['wvfm_valid'][iadc, channels] = True
                         wvfm_arr[ievent]['samples'][iadc, channels] = data[data_index.item()]['voltage']
                         # Check for clipping (ADC saturation at max value ~32764)
@@ -222,8 +224,9 @@ class LightMPDEventGenerator(H5FlowGenerator):
                     else:
                         print("ADC", hex(sn)," not found")
 
-            # apply different clock frequency
-            event_arr['tai_ns'] = (event_arr['tai_ns'] * self.clock_timestamp_factor).astype(event_arr.dtype['tai_ns'].base)
+            # apply different clock frequency (only if != 1: the float multiplication would round tai_ns to 256 ns again)
+            if self.clock_timestamp_factor != 1:
+                event_arr['tai_ns'] = (event_arr['tai_ns'] * self.clock_timestamp_factor).astype(event_arr.dtype['tai_ns'].base)
 
             # mask off any totally empty events
             mask = np.any(event_arr['wvfm_valid'], axis=(-1,-2))
