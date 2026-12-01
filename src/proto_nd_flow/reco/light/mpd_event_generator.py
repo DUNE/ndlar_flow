@@ -29,6 +29,27 @@ class LightMPDEventGenerator(H5FlowGenerator):
          - ``rwm_channel`` : ``[int,int]``, optional, RWM channel
          - ``max_tai_spread_ns`` : ``int``, optional, largest spread of the board times within an event for
             ``board_time_ok`` [ns] (default = 32, i.e. two 16 ns ticks)
+         - ``repair_corrupted`` : ``bool``, optional, rebuild the samples of corrupted channels (default = False)
+
+        Corrupted channels (``corrupted`` in the wvfm dataset, always filled):
+            Valid samples are the 14-bit ADC code x 4, so their 2 lowest bits are always 0. In Run 3 some channels
+            (only channels 16-47 of a board, fixed for a whole run) are read with the 16-bit word boundaries shifted
+            by 2 bits in the serial stream: each stored word holds the 14 lowest bits of its own sample shifted up by
+            2 (the top 2 bits of the true sample are lost from this word) and, in its 2 lowest bits, the top 2 bits of
+            the PREVIOUS sample. A channel is flagged ``corrupted`` if any of its samples is not a multiple of 4.
+
+            With ``repair_corrupted: True`` every sample t of a corrupted channel is rebuilt as::
+
+                u_t  = sample_t & 0xFFFF                          (16-bit word)
+                word = (u_t >> 2) | ((u_{t+1} & 3) << 14)         (top 2 bits taken from the NEXT word)
+
+            and the channel is flagged ``repaired``. This is exact for every sample except the LAST one of the
+            waveform, whose top 2 bits are in no stored word: for it the top 2 bits of the previous sample are
+            used (the 2 lowest bits of the last word). This is exact as long as the last two samples have the same
+            top 2 bits, i.e. differ by less than ~16 000 ADC, which holds whenever the waveform is back near its
+            baseline at the end of the readout window. Validated on runs 1939 and 1942 (repaired baselines and noise
+            equal to good channels, pulses up to 60 000 ADC consistent with the other channels of the light trap).
+            ``clipped`` is computed after the repair.
 
 
         Generates a lightweight "event" dataset along with a dataset containing
@@ -76,6 +97,8 @@ class LightMPDEventGenerator(H5FlowGenerator):
 
             samples     i2(n_adc,n_channels,n_samples), sample 10-bit ADC value (lowest 6 bits are not used)
             clipped     ?(n_adc,n_channels),            boolean indicator if any samples are saturated
+            corrupted   ?(n_adc,n_channels),            True if any raw sample is not a multiple of 4 (see above)
+            repaired    ?(n_adc,n_channels),            True if the samples were rebuilt (repair_corrupted: True)
     '''
     defaults = dict(
         n_adcs = 8,
@@ -89,7 +112,8 @@ class LightMPDEventGenerator(H5FlowGenerator):
         tai_ns_window = 1000,
         rwm_channel = [],
         rwm_threshold = 10000,
-        max_tai_spread_ns = 32
+        max_tai_spread_ns = 32,
+        repair_corrupted = False
         )
 
     def event_dtype(self): return np.dtype([
@@ -109,8 +133,24 @@ class LightMPDEventGenerator(H5FlowGenerator):
 
     def wvfm_dtype(self): return np.dtype([
         ('samples', 'i2', (self.n_adcs, self.n_channels, self.n_samples)),  # sample value
-        ('clipped', '?', (self.n_adcs, self.n_channels))  # boolean indicator if any samples are saturated
+        ('clipped', '?', (self.n_adcs, self.n_channels)),  # boolean indicator if any samples are saturated
+        ('corrupted', '?', (self.n_adcs, self.n_channels)),  # any raw sample not a multiple of 4 (2-bit word shift)
+        ('repaired', '?', (self.n_adcs, self.n_channels))  # samples rebuilt (repair_corrupted)
     ])
+
+    @staticmethod
+    def repair_shifted_words(voltage):
+        '''
+        Rebuilds waveforms read with the 16-bit word boundaries shifted by 2 bits (see the class docstring).
+
+        :param voltage: ``int16`` array (..., n_samples) of corrupted waveforms
+        :returns: ``int16`` array of the same shape. Exact except for the last sample, whose top 2 bits are taken
+            from the previous sample (the 2 lowest bits of the last word).
+        '''
+        u = voltage.astype(np.int32) & 0xFFFF
+        top = np.concatenate([u[..., 1:] & 3, u[..., -1:] & 3], axis=-1)
+        word = ((u >> 2) | (top << 14)) & 0xFFFF
+        return np.where(word >= 32768, word - 65536, word).astype(np.int16)
 
     def __init__(self, **params):
         super(LightMPDEventGenerator, self).__init__(**params)
@@ -232,9 +272,17 @@ class LightMPDEventGenerator(H5FlowGenerator):
                                                              + np.uint64(time[data_index.item()]['tai_ns'][0]))
                         event_arr[ievent]['time_flag'][iadc] = time[data_index.item()]['flag'][0]
                         event_arr[ievent]['wvfm_valid'][iadc, channels] = True
-                        wvfm_arr[ievent]['samples'][iadc, channels] = data[data_index.item()]['voltage']
-                        # Check for clipping (ADC saturation at max value ~32764)
-                        wvfm_arr[ievent]['clipped'][iadc, channels] = np.any(np.abs(data[data_index.item()]['voltage']) >= 32764, axis=-1)
+                        voltage = data[data_index.item()]['voltage']
+                        # Check for corrupted channels (2-bit word shift: samples not multiples of 4) and repair
+                        corrupted = np.any(voltage % 4 != 0, axis=-1)
+                        wvfm_arr[ievent]['corrupted'][iadc, channels] = corrupted
+                        if self.repair_corrupted and corrupted.any():
+                            voltage = voltage.copy()
+                            voltage[corrupted] = self.repair_shifted_words(voltage[corrupted])
+                            wvfm_arr[ievent]['repaired'][iadc, channels] = corrupted
+                        wvfm_arr[ievent]['samples'][iadc, channels] = voltage
+                        # Check for clipping (ADC saturation at max value ~32764), after the repair
+                        wvfm_arr[ievent]['clipped'][iadc, channels] = np.any(np.abs(voltage) >= 32764, axis=-1)
                     else:
                         print("ADC", hex(sn)," not found")
 

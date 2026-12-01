@@ -25,3 +25,4 @@ params:
   rwm_channel: [0,18]
   rwm_threshold: 10000
   max_tai_spread_ns: 32  # board_time_ok: largest spread of the 8 board times in an event [ns]
+  repair_corrupted: True  # rebuild channels read with a 2-bit word shift (flags corrupted / repaired in light/wvfm)
