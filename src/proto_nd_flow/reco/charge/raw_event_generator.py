@@ -454,10 +454,13 @@ class RawEventGenerator(H5FlowGenerator):
             self.delay_extractor.update(packet_buffer)
 
         if self.anchor_unix_ts is None:
-            packet_msg_unix_ts = get_unix_timestamps(packet_buffer)
-            self.anchor_unix_ts = get_anchor_unix_ts(
-                packet_buffer, packet_msg_unix_ts,
-                self.delay_extractor)
+            if self.is_mc:
+                self.anchor_unix_ts = 0
+            else:
+                packet_msg_unix_ts = get_unix_timestamps(packet_buffer)
+                self.anchor_unix_ts = get_anchor_unix_ts(
+                    packet_buffer, packet_msg_unix_ts,
+                    self.delay_extractor)
 
         unix_ts, unix_ts_usec, abs_ticks = self.get_timestamps(packet_buffer)
 
