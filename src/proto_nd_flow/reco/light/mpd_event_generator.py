@@ -9,6 +9,12 @@ from h5flow import H5FLOW_MPI
 
 import adc64format
 
+try:  # only used in error messages
+    from importlib.metadata import version as _package_version
+    _ADC64FORMAT_VERSION = _package_version('adc64format')
+except Exception:
+    _ADC64FORMAT_VERSION = '(version unknown)'
+
 # sync words of the MPD raw format (adc64format.mpd_format_reader)
 RUN_START_SYNCS = (0x72617453, 0x67654246)  # 'Star', file begin
 RUN_STOP_SYNCS = (0x706f7453, 0x646e4546)  # 'Stop', file end
@@ -231,7 +237,8 @@ class LightMPDEventGenerator(H5FlowGenerator):
             # when the waveforms are stored). A board missing in every event does not prevent this; missing boards
             # are handled per event in next(), not here.
             while not self._at_end_of_data():
-                _, n_bytes, chunk = adc64format.mpd_parse_chunk(self.input_file.stream)
+                _, n_bytes, chunk = self._read_chunk_safely(
+                    lambda: adc64format.mpd_parse_chunk(self.input_file.stream))
                 n_bytes_first_event = n_bytes if n_bytes_first_event is None else n_bytes_first_event
                 first_data = next((dev_data for dev_data in chunk['data'] if dev_data is not None), None)
                 if first_data is not None:
@@ -368,13 +375,28 @@ class LightMPDEventGenerator(H5FlowGenerator):
             n_skipped += 1
         return n_skipped
 
+    def _read_chunk_safely(self, read_function):
+        ''' Call an adc64format read; turn its crash on an empty device block (numpy >= 2) into an explicit error.
+        The stream is then in the middle of an event, so the event cannot be skipped: the job stops. '''
+        position_b = self.input_file.stream.tell()
+        try:
+            return read_function()
+        except TypeError as err:
+            if '0-dimensional' not in str(err):
+                raise  # a different TypeError: do not hide it
+            raise RuntimeError(
+                f'{self.classname}: adc64format could not parse the event starting at byte {position_b} of '
+                f'{self.input_filename}: probably an empty device block (a board sent no data). adc64format '
+                f'{_ADC64FORMAT_VERSION} fails on it with numpy >= 2 (int() of a 1-element array in mpd_parse_device; '
+                'fix: int(device_payload_size[0])). Update adc64format to a fixed version, or use numpy < 2.') from err
+
     def _read_raw_events(self, n_events):
         ''' Read up to n_events events, stopping at the end of the data (the run-stop record or the end of the file) '''
         raw_events = []
         for _ in range(n_events):
             if self._at_end_of_data():
                 break
-            raw_event = self.input_file.next(1)[0]
+            raw_event = self._read_chunk_safely(lambda: self.input_file.next(1)[0])
             if not raw_event:
                 break
             raw_events.append(raw_event)
@@ -510,7 +532,9 @@ class LightMPDEventGenerator(H5FlowGenerator):
                 self.curr_position += len(raw_events)
                 if raw_events:
                     event_arr, wvfm_arr = self._build_events(raw_events)
-                if self.n_events_written == 0 and self.n_events_skipped >= self.abort_if_first_n_skipped:
+                # abort only if this batch kept nothing either (n_events_written is updated after the loop)
+                if (self.n_events_written == 0 and len(event_arr) == 0
+                        and self.n_events_skipped >= self.abort_if_first_n_skipped):
                     raise RuntimeError(f'first {self.n_events_skipped} events all skipped\n'
                                        + self._missing_board_message())
                 if len(event_arr) or not raw_events:
