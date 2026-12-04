@@ -9,6 +9,12 @@ from h5flow import H5FLOW_MPI
 
 import adc64format
 
+# sync words of the MPD raw format (adc64format.mpd_format_reader)
+RUN_START_SYNCS = (0x72617453, 0x67654246)  # 'Star', file begin
+RUN_STOP_SYNCS = (0x706f7453, 0x646e4546)  # 'Stop', file end
+EVENT_SYNC = 0x2a50d5af
+JSON_SYNC = 0x4e4f534a
+
 
 class LightMPDEventGenerator(H5FlowGenerator):
     '''
@@ -24,12 +30,45 @@ class LightMPDEventGenerator(H5FlowGenerator):
          - ``sync_buffer`` : ``int``, optional, number of events to scan to find the first sync for each event builder process, only relevant if using MPI
          - ``clock_timestamp_factor`` : ``float``, tick size for ``tai_ns`` in raw data [ns] (default = 0.625)
          - ``batch_size`` : ``int``, optional, number of events to buffer before initiating next loop iteration (default = 128)
-         - ``sn_table`` : ``list`` of ``int``, optional, serial number of each ADC (determines order of the ADCs in the output data type,
-            if not give order like in data file)
+         - ``sn_table`` : ``list`` of serial numbers (hex string or int), required (from the yaml), one per ADC
+            (``n_adcs`` entries): the position in the list is the ADC index in the output, hence the channel -> detector
+            mapping. The device blocks of each raw event are matched to it by their serial number.
          - ``rwm_channel`` : ``[int,int]``, optional, RWM channel
          - ``max_tai_spread_ns`` : ``int``, optional, largest spread of the board times within an event for
             ``board_time_ok`` [ns] (default = 32, i.e. two 16 ns ticks)
          - ``repair_corrupted`` : ``bool``, optional, rebuild the samples of corrupted channels (default = False)
+         - ``skip_incomplete_events`` : ``bool``, optional, do not write events in which a board of ``sn_table`` has
+            no data (default = False: such events are written with the slot of the board empty)
+         - ``allow_missing_boards`` : ``list`` of serial numbers (hex string or int), optional, boards that may be
+            missing without skipping the event, e.g. a board known to be off for the run (default = [])
+         - ``abort_if_first_n_skipped`` : ``int``, optional, stop with an error if this many events were skipped before
+            the first event was written, e.g. a dead board (default = 100)
+         - ``max_skip_warnings`` : ``int``, optional, number of skipped events reported one by one in the log, the
+            others are only counted (default = 10)
+
+        Missing boards:
+            A board can be missing from an event in two ways in the raw file: no device block at all (``n_dev`` <
+            ``n_adcs``), or an empty device block (payload <= 20 bytes, returned as ``None`` by ``adc64format``, its
+            serial number is then unknown). A board of ``sn_table`` is missing if no device block with data has its
+            serial number. With ``skip_incomplete_events: True`` such events are not written (the output ``id`` stays
+            contiguous, ``event`` keeps the raw event number), unless all missing boards are in
+            ``allow_missing_boards``. The first ``max_skip_warnings`` skipped events are logged with their raw event
+            number, and a summary warning is logged at the end of the job. If no event could be written (or the
+            first ``abort_if_first_n_skipped`` events were all skipped) the job stops with an error that explains how to
+            process the file without the board (``allow_missing_boards``). Events in which a present board read a
+            different set of channels (channel mask) than in its first event are kept (see ``wvfm_valid``) and counted.
+            The event loop reads until the run-stop record or the end of the file (event sizes may differ), and a file
+            without events (only a run-stop record) gives an empty output with a warning.
+
+            Attributes of the event dataset, written at the end of the job:
+             - ``n_events_read`` : raw events read (from ``start_position``)
+             - ``n_events_written`` : events written
+             - ``n_events_skipped_missing_board`` : events skipped (``skip_incomplete_events``)
+             - ``n_events_board_missing`` : ``(n_adcs,)`` events in which each board was missing (kept or skipped)
+             - ``channel_mask`` : ``(n_adcs,)`` 64-bit mask of the channels read by each board in its first event
+               (bit i = channel i, 0 if the board never had data)
+             - ``n_events_channel_mask_changed`` : ``(n_adcs,)`` events in which the mask of a board differed
+            ``end_position`` is -1 if the file is read to the end.
 
         Corrupted channels (``corrupted`` in the wvfm dataset, always filled):
             Valid samples are the 14-bit ADC code x 4, so their 2 lowest bits are always 0. In Run 3 some channels
@@ -113,7 +152,11 @@ class LightMPDEventGenerator(H5FlowGenerator):
         rwm_channel = [],
         rwm_threshold = 10000,
         max_tai_spread_ns = 32,
-        repair_corrupted = False
+        repair_corrupted = False,
+        skip_incomplete_events = False,
+        allow_missing_boards = [],
+        abort_if_first_n_skipped = 100,
+        max_skip_warnings = 10
         )
 
     def event_dtype(self): return np.dtype([
@@ -132,7 +175,8 @@ class LightMPDEventGenerator(H5FlowGenerator):
         ])
 
     def wvfm_dtype(self): return np.dtype([
-        ('samples', 'i2', (self.n_adcs, self.n_channels, self.n_samples)),  # sample value
+        # sample value (h5py does not accept a 0-length axis: 1 placeholder sample if the file has no events)
+        ('samples', 'i2', (self.n_adcs, self.n_channels, max(self.n_samples, 1))),
         ('clipped', '?', (self.n_adcs, self.n_channels)),  # boolean indicator if any samples are saturated
         ('corrupted', '?', (self.n_adcs, self.n_channels)),  # any raw sample not a multiple of 4 (2-bit word shift)
         ('repaired', '?', (self.n_adcs, self.n_channels))  # samples rebuilt (repair_corrupted)
@@ -159,55 +203,78 @@ class LightMPDEventGenerator(H5FlowGenerator):
         for key,val in self.defaults.items():
             setattr(self, key, params.get(key,val))
         self.n_samples = 0
+        self.allow_missing_boards = [self._as_serial(value) for value in self.allow_missing_boards]
 
         self.wvfm_dset_name = params['wvfm_dset_name']
         self.event_dset_name = self.dset_name
 
+        # board order: required from the yaml (the order of the device blocks in the file is not guaranteed, and the
+        # ADC index sets the channel -> detector mapping downstream)
+        if 'sn_table' not in params:
+            raise ValueError(f'{self.classname}: sn_table is required (it fixes the ADC order, hence the channel -> '
+                             'detector mapping). Give the serial number of each ADC in the yaml.')
+        self.sn_table = [self._as_serial(value) for value in params['sn_table']]
+        if len(self.sn_table) != self.n_adcs:
+            raise ValueError(f'{self.classname}: sn_table has {len(self.sn_table)} entries, n_adcs is {self.n_adcs}')
 
         self.input_file = adc64format.MPDReader(self.input_filename,self.n_adcs)
         self.input_file.open()
-        # Read run info
-        _, self.nbytes_runinfo, self.runinfo =adc64format.mpd_parse_run_start(self.input_file.stream)
-        # use the first file for the event reference
-        _, self.chunk_size, test_event = adc64format.mpd_parse_chunk(self.input_file.stream)
-        self.chunk_size = np.uint64(self.chunk_size) # prevent overflow w/ large files and numpy2
-        if any(dev_data is None for dev_data in test_event['data']):
-            print("First event corrupted, check second event")
-            _, self.chunk_size, test_event = adc64format.mpd_parse_chunk(self.input_file.stream)
-        if any(dev_data is None for dev_data in test_event['data']):
-            print("Second event also corrupted, assuming all events are corrupted")
-            print("Parsing only valid ADCs")
-            self.valid_adc_index = [index for index, value in enumerate(test_event['data']) if value is not None]
-            if not self.valid_adc_index:
-                raise ValueError("No valid ADCs found")
-        else:
-            self.valid_adc_index = range(len(test_event['data']))
-        self.first_valid_adc = self.valid_adc_index[0]
-        ndevices = len(test_event['data'])
-        total_length_b = self.input_file.stream.seek(0, 2)-self.nbytes_runinfo
-        self.input_file.reset()
-        self.n_samples = test_event['data'][self.first_valid_adc].dtype['voltage'].shape[-1]
+        self.file_size_b = self.input_file.stream.seek(0, 2)
+        self.input_file.stream.seek(0, 0)
 
-        if 'sn_table' in params:
-            self.sn_table = [int(value,16) for value in params['sn_table']]
+        # a file can contain no events at all (e.g. only a run-stop record when the DAQ stopped immediately)
+        self.file_has_events = self._starts_with_run_start()
+        n_bytes_first_event = None
+        if self.file_has_events:
+            _, self.nbytes_runinfo, self.runinfo = adc64format.mpd_parse_run_start(self.input_file.stream)
+            # n_samples from the first device block with data (all boards have the same waveform length, checked
+            # when the waveforms are stored). A board missing in every event does not prevent this; missing boards
+            # are handled per event in next(), not here.
+            while not self._at_end_of_data():
+                _, n_bytes, chunk = adc64format.mpd_parse_chunk(self.input_file.stream)
+                n_bytes_first_event = n_bytes if n_bytes_first_event is None else n_bytes_first_event
+                first_data = next((dev_data for dev_data in chunk['data'] if dev_data is not None), None)
+                if first_data is not None:
+                    self.n_samples = first_data.dtype['voltage'].shape[-1]
+                    break
+            if self.n_samples == 0:
+                logging.warning(f'{self.classname}: no board with data in {self.input_filename}')
         else:
-            self.sn_table = [device["serial"].item() for device in test_event["device"]]
+            self.nbytes_runinfo = 0
+            logging.warning(f'{self.classname}: no run-start record in {self.input_filename}, the file contains no events')
 
-        #Positions in #chunks/events (not bytes)
-        self.end_position = total_length_b // self.chunk_size if self.end_position is None else min(self.end_position, total_length_b // self.chunk_size)
+        # number of events in the file, only used for the progress bar: the size of the first event can differ from the
+        # others (missing boards), so the loop itself reads until the end of the file (or end_position)
+        self.n_events_estimate = ((self.file_size_b - self.nbytes_runinfo) // n_bytes_first_event
+                                  if n_bytes_first_event else 0)
+
+        # Positions in raw events (not bytes), counting every event read, kept or skipped
         self.start_position = 0 if self.start_position is None else self.start_position
         self.curr_position = self.start_position
 
-        # skip to start position
+        # bookkeeping of missing boards / channel masks, reported at the end and stored as attributes of the event dset
+        self.n_events_read = 0
+        self.n_events_written = 0
+        self.n_events_skipped = 0
+        self.n_events_board_missing = np.zeros(len(self.sn_table), dtype=np.int64)  # per board, kept or skipped
+        self.channel_mask = np.zeros(len(self.sn_table), dtype=np.uint64)  # bit_mask of the first event with the board
+        self.n_events_channel_mask_changed = np.zeros(len(self.sn_table), dtype=np.int64)
+
+        # skip to start position (reset() also initialises the reader's internal state used by close())
+        self.input_file.reset()
         self.input_file.stream.seek(self.nbytes_runinfo, 0)
-        self.input_file.skip(self.start_position)
+        if self.file_has_events:
+            n_skipped = self._skip_raw_events(self.start_position)
+            if n_skipped < self.start_position:
+                logging.warning(f'{self.classname}: start_position {self.start_position} is beyond the end of the file '
+                                f'({n_skipped} events)')
 
     def __len__(self):
-        return (self.end_position - self.start_position) // (self.batch_size)
-
-    def finish(self):
-        self.input_file.close()
-        super(LightMPDEventGenerator, self).finish()
+        # only used for the progress bar (estimate, see __init__)
+        n_events = self.n_events_estimate - self.start_position
+        if self.end_position is not None:
+            n_events = min(n_events, self.end_position - self.start_position)
+        return max(n_events, 0) // self.batch_size
 
     def init(self):
         super(LightMPDEventGenerator, self).init()
@@ -227,13 +294,26 @@ class LightMPDEventGenerator(H5FlowGenerator):
                                     classname=self.classname,
                                     class_version=self.class_version,
                                     start_position=self.start_position,
-                                    end_position=self.end_position,
+                                    end_position=-1 if self.end_position is None else self.end_position,  # -1: end of file
                                     input_filename=self.input_filename,
                                     wvfm_dset_name=self.wvfm_dset_name,
                                     **params
                                     )
 
     def finish(self):
+        counts = dict(
+            n_events_read=self.n_events_read,
+            n_events_written=self.n_events_written,
+            n_events_skipped_missing_board=self.n_events_skipped,
+            n_events_board_missing=self.n_events_board_missing,
+            channel_mask=self.channel_mask,
+            n_events_channel_mask_changed=self.n_events_channel_mask_changed,
+            )
+        if H5FLOW_MPI:
+            counts = self.comm.bcast(counts)  # only rank 0 reads the file; attributes are written collectively
+        if self.rank == 0:
+            self._log_summary()
+        self.data_manager.set_attrs(self.event_dset_name, **counts)
         super(LightMPDEventGenerator, self).finish()
         self.input_file.close()
 
@@ -241,78 +321,203 @@ class LightMPDEventGenerator(H5FlowGenerator):
     def valid_array(arr):
         return arr is not None
 
-    def next(self):
-        matched_events = None
-        if self.rank == 0:
-            # only read from single process
-            matched_events = self.input_file.next(self.batch_size)
-        # format events into output shape / structure
-        if matched_events is not None:
-            # create new event array / waveform array
-            nevents = len(matched_events)
-            event_arr = np.zeros(nevents, dtype=self.event_dtype)
-            wvfm_arr = np.zeros(nevents, dtype=self.wvfm_dtype)
-            for ievent,events in enumerate(matched_events):
-                if not events:
+    @staticmethod
+    def _as_serial(value):
+        ''' Board serial number from the yaml: hex string ('0x0f224192') or int '''
+        return int(value, 16) if isinstance(value, str) else int(value)
+
+    def _starts_with_run_start(self):
+        ''' True if the file starts with a run-start record (files with only a run-stop record contain no events) '''
+        stream = self.input_file.stream
+        position = stream.tell()
+        header = stream.read(4)
+        stream.seek(position, 0)
+        if len(header) < 4:
+            return False
+        sync = int(np.frombuffer(header, dtype='u4')[0])
+        if sync in RUN_START_SYNCS:
+            return True
+        if sync in RUN_STOP_SYNCS:
+            return False
+        raise ValueError(f'{self.classname}: {self.input_filename} does not start with a run-start or run-stop record '
+                         f'(first word {hex(sync)})')
+
+    def _at_end_of_data(self):
+        ''' True at the end of the file or at the run-stop record (does not move the stream) '''
+        stream = self.input_file.stream
+        position = stream.tell()
+        if position + 8 > self.file_size_b:
+            return True
+        sync = int(np.frombuffer(stream.read(4), dtype='u4')[0])
+        stream.seek(position, 0)
+        return sync in RUN_STOP_SYNCS
+
+    def _skip_raw_events(self, n_events):
+        ''' Skip n_events events using only their headers (event sizes may differ). Returns the number skipped. '''
+        stream = self.input_file.stream
+        n_skipped = 0
+        while n_skipped < n_events and not self._at_end_of_data():
+            sync, size = np.frombuffer(stream.read(8), dtype='u4')
+            if sync == JSON_SYNC:  # JSON block between events
+                stream.seek(int(size), 1)
+                continue
+            if sync != EVENT_SYNC:
+                raise ValueError(f'{self.classname}: event header not found while skipping to start_position '
+                                 f'(word {hex(int(sync))} at byte {stream.tell() - 8})')
+            stream.seek(int(size), 1)
+            n_skipped += 1
+        return n_skipped
+
+    def _read_raw_events(self, n_events):
+        ''' Read up to n_events events, stopping at the end of the data (the run-stop record or the end of the file) '''
+        raw_events = []
+        for _ in range(n_events):
+            if self._at_end_of_data():
+                break
+            raw_event = self.input_file.next(1)[0]
+            if not raw_event:
+                break
+            raw_events.append(raw_event)
+        return raw_events
+
+    def _missing_board_message(self):
+        ''' Text listing the boards missing so far and how to process a file without a board '''
+        missing = [f'{hex(sn)} (ADC {iadc}) in {n} events'
+                   + (' (in allow_missing_boards: these events are kept)' if sn in self.allow_missing_boards else '')
+                   for iadc, (sn, n) in enumerate(zip(self.sn_table, self.n_events_board_missing)) if n > 0]
+        return (f'{self.classname}: {self.n_events_skipped} / {self.n_events_read} events skipped because not all '
+                f'boards had data ({self.input_filename})\n'
+                f'  missing: {"; ".join(missing)}\n'
+                '  If a board was known to be off, process the file without it by adding its serial number to '
+                'allow_missing_boards in the yaml (e.g. LightMPDEventGenerator_Run3.yaml): its slot stays empty '
+                '(wvfm_valid = 0, sn = 0).')
+
+    def _log_summary(self):
+        ''' End-of-job warnings: skipped events, missing boards (kept events), changed channel masks '''
+        if self.n_events_skipped > 0:
+            logging.warning(self._missing_board_message())
+        elif self.n_events_board_missing.any():
+            missing = [f'{hex(sn)} (ADC {iadc}) in {n} events' for iadc, (sn, n)
+                       in enumerate(zip(self.sn_table, self.n_events_board_missing)) if n > 0]
+            logging.warning(f'{self.classname}: events kept with missing boards (allow_missing_boards or '
+                            f'skip_incomplete_events: False): {"; ".join(missing)}')
+        if self.n_events_channel_mask_changed.any():
+            changed = [f'{hex(sn)} (ADC {iadc}) in {n} events' for iadc, (sn, n)
+                       in enumerate(zip(self.sn_table, self.n_events_channel_mask_changed)) if n > 0]
+            logging.warning(f'{self.classname}: channel mask different from the first event (events kept, see '
+                            f'wvfm_valid): {"; ".join(changed)}')
+
+    def _build_events(self, raw_events):
+        ''' Fill the event and waveform arrays from a list of raw events. Incomplete events are dropped if
+        skip_incomplete_events (boards in allow_missing_boards may be missing). '''
+        nevents = len(raw_events)
+        event_arr = np.zeros(nevents, dtype=self.event_dtype)
+        wvfm_arr = np.zeros(nevents, dtype=self.wvfm_dtype)
+        keep = np.ones(nevents, dtype=bool)
+        for ievent,events in enumerate(raw_events):
+            if not events:
+                keep[ievent] = False
+                continue
+            event = events['event']
+            self.n_events_read += 1
+            # boards with data in this event: an empty device block (payload <= 20 B) is returned as None (its serial
+            # number is then unknown), a board that sent nothing has no device block at all
+            board_index = {int(dev['serial'][0]): i for i, dev in enumerate(events['device'])
+                           if dev is not None and events['data'][i] is not None and events['time'][i] is not None}
+            missing = [iadc for iadc, sn in enumerate(self.sn_table) if sn not in board_index]
+            self.n_events_board_missing[missing] += 1
+            if self.skip_incomplete_events and any(self.sn_table[iadc] not in self.allow_missing_boards
+                                                   for iadc in missing):
+                keep[ievent] = False
+                self.n_events_skipped += 1
+                if self.n_events_skipped <= self.max_skip_warnings:
+                    logging.warning(f'{self.classname}: skipped raw event {event["event"][0]}, missing boards '
+                                    f'{[hex(self.sn_table[iadc]) for iadc in missing]}'
+                                    + (' (further skipped events are only counted)'
+                                       if self.n_events_skipped == self.max_skip_warnings else ''))
+                continue
+            event_arr[ievent]['event'] = event['event'][0]
+            event_arr[ievent]['n_dev'] = event['n_dev'][0]
+            for iadc, sn in enumerate(self.sn_table):
+                if sn not in board_index:
                     continue
-                event = events['event']
-                data = [np.array(events['data'][index]) for index in self.valid_adc_index]
-                device = np.array([events['device'][index] for index in self.valid_adc_index])
-                time = np.array([events['time'][index] for index in self.valid_adc_index])
-                event_arr[ievent]['event'] = event['event'][0]
-                event_arr[ievent]['n_dev'] = event['n_dev'][0]
-                for iadc, sn in enumerate(self.sn_table):
-                    data_index = np.where(device["serial"] == sn)[0]
-                    if len(data_index):
-                        channels = data[data_index.item()]['channel']
-                        event_arr[ievent]['sn'][iadc] = device[data_index.item()]['serial'][0]
-                        event_arr[ievent]['utime_ms'][iadc] = event['unix_ms'][0]
-                        # integer arithmetic: tai_s * 1e9 in float64 is rounded to 256 ns steps at ~1.8e18 ns
-                        event_arr[ievent]['tai_ns'][iadc] = (np.uint64(time[data_index.item()]['tai_s'][0]) * np.uint64(1_000_000_000)
-                                                             + np.uint64(time[data_index.item()]['tai_ns'][0]))
-                        event_arr[ievent]['time_flag'][iadc] = time[data_index.item()]['flag'][0]
-                        event_arr[ievent]['wvfm_valid'][iadc, channels] = True
-                        voltage = data[data_index.item()]['voltage']
-                        # Check for corrupted channels (2-bit word shift: samples not multiples of 4) and repair
-                        corrupted = np.any(voltage % 4 != 0, axis=-1)
-                        wvfm_arr[ievent]['corrupted'][iadc, channels] = corrupted
-                        if self.repair_corrupted and corrupted.any():
-                            voltage = voltage.copy()
-                            voltage[corrupted] = self.repair_shifted_words(voltage[corrupted])
-                            wvfm_arr[ievent]['repaired'][iadc, channels] = corrupted
-                        wvfm_arr[ievent]['samples'][iadc, channels] = voltage
-                        # Check for clipping (ADC saturation at max value ~32764), after the repair
-                        wvfm_arr[ievent]['clipped'][iadc, channels] = np.any(np.abs(voltage) >= 32764, axis=-1)
-                    else:
-                        print("ADC", hex(sn)," not found")
+                i = board_index[sn]
+                data = events['data'][i]
+                time = events['time'][i]
+                channels = data['channel']
+                # channel mask: first event with this board is the reference, count the events that differ
+                bit_mask = np.uint64(time['bit_mask'][0])
+                if self.channel_mask[iadc] == 0:
+                    self.channel_mask[iadc] = bit_mask
+                elif bit_mask != self.channel_mask[iadc]:
+                    self.n_events_channel_mask_changed[iadc] += 1
+                event_arr[ievent]['sn'][iadc] = sn
+                event_arr[ievent]['utime_ms'][iadc] = event['unix_ms'][0]
+                # integer arithmetic: tai_s * 1e9 in float64 is rounded to 256 ns steps at ~1.8e18 ns
+                event_arr[ievent]['tai_ns'][iadc] = (np.uint64(time['tai_s'][0]) * np.uint64(1_000_000_000)
+                                                     + np.uint64(time['tai_ns'][0]))
+                event_arr[ievent]['time_flag'][iadc] = time['flag'][0]
+                event_arr[ievent]['wvfm_valid'][iadc, channels] = True
+                voltage = data['voltage']
+                # Check for corrupted channels (2-bit word shift: samples not multiples of 4) and repair
+                corrupted = np.any(voltage % 4 != 0, axis=-1)
+                wvfm_arr[ievent]['corrupted'][iadc, channels] = corrupted
+                if self.repair_corrupted and corrupted.any():
+                    voltage = voltage.copy()
+                    voltage[corrupted] = self.repair_shifted_words(voltage[corrupted])
+                    wvfm_arr[ievent]['repaired'][iadc, channels] = corrupted
+                # try/except instead of a length check: no cost unless the lengths differ
+                try:
+                    wvfm_arr[ievent]['samples'][iadc, channels] = voltage
+                except ValueError as err:
+                    raise ValueError(f'{self.classname}: board {hex(sn)} (ADC {iadc}) has waveforms of '
+                                     f'{voltage.shape[-1]} samples in raw event {event["event"][0]}, expected '
+                                     f'{self.n_samples} (from the first board with data in the file). Boards with '
+                                     f'different waveform lengths are not supported ({self.input_filename}).') from err
+                # Check for clipping (ADC saturation at max value ~32764), after the repair
+                wvfm_arr[ievent]['clipped'][iadc, channels] = np.any(np.abs(voltage) >= 32764, axis=-1)
 
-            # apply different clock frequency (only if != 1: the float multiplication would round tai_ns to 256 ns again)
-            if self.clock_timestamp_factor != 1:
-                event_arr['tai_ns'] = (event_arr['tai_ns'] * self.clock_timestamp_factor).astype(event_arr.dtype['tai_ns'].base)
+        event_arr = event_arr[keep]
+        wvfm_arr = wvfm_arr[keep]
 
-            # consistency of the boards within each event: spread of the board times (boards present: sn != 0)
-            present = event_arr['sn'] != 0
-            t = event_arr['tai_ns'].astype(np.int64)
-            t_max = np.where(present, t, np.iinfo(np.int64).min).max(axis=-1)
-            t_min = np.where(present, t, np.iinfo(np.int64).max).min(axis=-1)
-            event_arr['tai_spread_ns'] = np.where(present.any(axis=-1), t_max - t_min, 0).clip(0, np.iinfo(np.uint32).max)
-            event_arr['board_time_ok'] = ((event_arr['n_dev'] == self.n_adcs) & present.all(axis=-1)
-                                          & (event_arr['tai_spread_ns'] <= self.max_tai_spread_ns)).astype(int)
+        # apply different clock frequency (only if != 1: the float multiplication would round tai_ns to 256 ns again)
+        if self.clock_timestamp_factor != 1:
+            event_arr['tai_ns'] = (event_arr['tai_ns'] * self.clock_timestamp_factor).astype(event_arr.dtype['tai_ns'].base)
 
-            # mask off any totally empty events
-            mask = np.any(event_arr['wvfm_valid'], axis=(-1,-2))
-            event_arr = event_arr[mask]
-            wvfm_arr = wvfm_arr[mask]
+        # consistency of the boards within each event: spread of the board times (boards present: sn != 0)
+        present = event_arr['sn'] != 0
+        t = event_arr['tai_ns'].astype(np.int64)
+        t_max = np.where(present, t, np.iinfo(np.int64).min).max(axis=-1)
+        t_min = np.where(present, t, np.iinfo(np.int64).max).min(axis=-1)
+        event_arr['tai_spread_ns'] = np.where(present.any(axis=-1), t_max - t_min, 0).clip(0, np.iinfo(np.uint32).max)
+        event_arr['board_time_ok'] = ((event_arr['n_dev'] == self.n_adcs) & present.all(axis=-1)
+                                      & (event_arr['tai_spread_ns'] <= self.max_tai_spread_ns)).astype(int)
 
-            # mask off any extraneous events
-            if self.curr_position + len(event_arr) > self.end_position:
-                mask = self.curr_position + np.arange(len(event_arr)) < self.end_position
-                event_arr = event_arr[mask]
-                wvfm_arr = wvfm_arr[mask]
-            self.curr_position += len(event_arr)
-        else:
-            event_arr = np.empty((0,), dtype=self.event_dtype)
-            wvfm_arr = np.empty((0,), dtype=self.wvfm_dtype)
+        # mask off any totally empty events
+        mask = np.any(event_arr['wvfm_valid'], axis=(-1,-2))
+        return event_arr[mask], wvfm_arr[mask]
+
+    def next(self):
+        event_arr = np.empty((0,), dtype=self.event_dtype)
+        wvfm_arr = np.empty((0,), dtype=self.wvfm_dtype)
+        if self.rank == 0 and self.file_has_events:
+            # only read from single process. Read batches until at least one event is kept or the data end: a batch
+            # in which every event was skipped must not end the loop (h5flow stops at the first empty slice)
+            while True:
+                n_request = (self.batch_size if self.end_position is None
+                             else min(self.batch_size, self.end_position - self.curr_position))
+                raw_events = self._read_raw_events(n_request) if n_request > 0 else []
+                self.curr_position += len(raw_events)
+                if raw_events:
+                    event_arr, wvfm_arr = self._build_events(raw_events)
+                if self.n_events_written == 0 and self.n_events_skipped >= self.abort_if_first_n_skipped:
+                    raise RuntimeError(f'first {self.n_events_skipped} events all skipped\n'
+                                       + self._missing_board_message())
+                if len(event_arr) or not raw_events:
+                    break
+            if not raw_events and self.n_events_written == 0 and self.n_events_skipped > 0:
+                raise RuntimeError('no event written\n' + self._missing_board_message())
+            self.n_events_written += len(event_arr)
 
         # tag beam events using the RWM: peak-to-peak of the RWM waveform above rwm_threshold, independent of the
         # pulse polarity (the Run 3 RWM pulse is negative: baseline ~ -2100 ADC, pulses down to ~ -32300 ADC).
