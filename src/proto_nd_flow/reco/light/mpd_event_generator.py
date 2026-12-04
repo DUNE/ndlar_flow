@@ -24,22 +24,26 @@ JSON_SYNC = 0x4e4f534a
 
 class LightMPDEventGenerator(H5FlowGenerator):
     '''
-        Light system event builder - converts multiple ADC64-formatted light files to an event-packed
-        h5flow-readable format. Uses the ``adc64format`` library.
+        Light system event builder for the Run 3 MPD raw format: reads one MPD file, in which the DAQ event builder
+        has already merged the data of all ADC64 boards into each event, and writes an event-packed h5flow format.
+        Uses the ``adc64format`` library (``MPDReader``).
+
+        Generates a lightweight "event" dataset along with a dataset containing event-packed raw waveforms
+        (1:1 references).
 
         Parameters:
-         - ``wvfm_dset_name`` : ``str``, required, path to dataset to store raw waveforms
-         - ``n_adcs`` : ``int``, number of ADC serial numbers (default = 2)
-         - ``n_channels`` : ``int``, number of channels per ADC (default = 64)
-         - ``sync_channel`` : ``int``, channel index to use for identifying sync events (default = 32)
-         - ``sync_threshold`` : ``int``, threshold for identifying sync events (default = 5000) [ADC]
-         - ``sync_buffer`` : ``int``, optional, number of events to scan to find the first sync for each event builder process, only relevant if using MPI
-         - ``clock_timestamp_factor`` : ``float``, tick size for ``tai_ns`` in raw data [ns] (default = 0.625)
-         - ``batch_size`` : ``int``, optional, number of events to buffer before initiating next loop iteration (default = 128)
+         - ``wvfm_dset_name`` : ``str``, required, path of the dataset for the raw waveforms
          - ``sn_table`` : ``list`` of serial numbers (hex string or int), required (from the yaml), one per ADC
             (``n_adcs`` entries): the position in the list is the ADC index in the output, hence the channel -> detector
             mapping. The device blocks of each raw event are matched to it by their serial number.
-         - ``rwm_channel`` : ``[int,int]``, optional, RWM channel
+         - ``n_adcs`` : ``int``, number of ADC boards (default = 8)
+         - ``n_channels`` : ``int``, number of channels per board (default = 64)
+         - ``batch_size`` : ``int``, optional, number of raw events read per loop iteration (default = 64)
+         - ``clock_timestamp_factor`` : ``float``, optional, factor applied to ``tai_ns`` (default = 1.0: the MPD time
+            block is already in ns; only applied if != 1, as the float product rounds the ns)
+         - ``rwm_channel`` : ``[int, int]``, optional, ``[adc, channel]`` of the beam RWM signal (default = []: no tag)
+         - ``rwm_threshold`` : ``int``, optional, peak-to-peak of the RWM waveform above which ``trig_type`` = 1
+            [ADC] (default = 10000)
          - ``max_tai_spread_ns`` : ``int``, optional, largest spread of the board times within an event for
             ``board_time_ok`` [ns] (default = 32, i.e. two 16 ns ticks)
          - ``repair_corrupted`` : ``bool``, optional, rebuild the samples of corrupted channels (default = False)
@@ -76,6 +80,9 @@ class LightMPDEventGenerator(H5FlowGenerator):
              - ``n_events_channel_mask_changed`` : ``(n_adcs,)`` events in which the mask of a board differed
             ``end_position`` is -1 if the file is read to the end.
 
+            With ``adc64format`` 0.1.4 and numpy >= 2, an empty device block makes ``adc64format`` itself crash; the job
+            then stops with an error that gives the byte position of the event and the fix in ``adc64format``.
+
         Corrupted channels (``corrupted`` in the wvfm dataset, always filled):
             Valid samples are the 14-bit ADC code x 4, so their 2 lowest bits are always 0. In Run 3 some channels
             (only channels 16-47 of a board, fixed for a whole run) are read with the 16-bit word boundaries shifted
@@ -96,65 +103,57 @@ class LightMPDEventGenerator(H5FlowGenerator):
             equal to good channels, pulses up to 60 000 ADC consistent with the other channels of the light trap).
             ``clipped`` is computed after the repair.
 
-
-        Generates a lightweight "event" dataset along with a dataset containing
-        event-packed raw waveforms.
-
-        Example config::
+        Example config (``yamls/proto_nd_flow/reco/light/LightMPDEventGenerator_Run3.yaml``, shortened)::
 
             flow:
                 source: light_event_generator
-                stages: []
 
             light_event_generator:
-                classname: LightADC64EventGenerator
-                path: module0_flow.reco.light.hdf5_event_generator
+                classname: LightMPDEventGenerator
+                path: proto_nd_flow.reco.light.mpd_event_generator
                 dset_name: 'light/events'
                 params:
                     wvfm_dset_name: 'light/wvfm'
-                    n_adcs: 2
+                    n_adcs: 8
                     n_channels: 64
-                    sync_channel: 32
-                    sn_table:
-                      - 175780172
-                      - 175854781
-                    batch_size: 128
-                    utime_ms_window: 1000
-                    tai_ns_window: 1000
+                    sn_table: ['0xcd94138', '0xcd8d648', '0x2650b3ff', '0x264bd8ff',
+                               '0x0cd8d636', '0x26517dff', '0x0f224192', '0x25b771ff']
+                    batch_size: 12
+                    rwm_channel: [0, 18]
+                    rwm_threshold: 10000
+                    repair_corrupted: True
+                    skip_incomplete_events: True
 
         ``events`` datatype::
 
-            id          u8,                     unique identifier per event
-            event       i4,                     event number from source ROOT file
-            sn          i4(n_adcs,),            serial number of adc
-            ch          u1(n_adcs,n_channels),  channel id
-            utime_ms    u8(n_adcs,n_channels),  unix time since epoch [ms]
-            tai_ns      u8(n_adcs,n_channels),  time since PPS [ns]
-            wvfm_valid  u1(n_adcs,n_channels),  boolean indicator if channel is present in event
-            trig_type   u1                      trigger type 0:threshold 1: beam
-            n_dev       u1                      number of boards in the event (raw event header)
-            time_flag   u1(n_adcs,)             per-board time flag from the raw time block (0 if the board is missing)
-            tai_spread_ns u4                    max - min of tai_ns over the boards present [ns] (normally 0 or 16)
-            board_time_ok u1                    1 if all n_adcs boards are present (n_dev == n_adcs) and
-                                                tai_spread_ns <= max_tai_spread_ns
+            id            u8                      unique identifier per event (contiguous, also with skipped events)
+            event         i4                      event number in the raw MPD file
+            sn            i4(n_adcs,)             serial number of each board (0 if the board is missing)
+            utime_ms      u8(n_adcs,)             unix time of the event [ms]; one value per event in the raw data,
+                                                  copied to every board present
+            tai_ns        u8(n_adcs,)             TAI time of each board [ns] (tai_s * 1e9 + tai_ns, exact integer;
+                                                  TAI = UTC + 37 s)
+            wvfm_valid    u1(n_adcs,n_channels)   1 if the channel was read out in the event
+            trig_type     u1                      1 = beam (RWM peak-to-peak > rwm_threshold),
+                                                  0 = sum ADC trigger or another trigger source
+            n_dev         u1                      number of device blocks in the raw event (counted by adc64format)
+            time_flag     u1(n_adcs,)             per-board time flag from the raw time block (0 if the board is missing)
+            tai_spread_ns u4                      max - min of tai_ns over the boards present [ns] (normally 0 or 16)
+            board_time_ok u1                      1 if all n_adcs boards are present (n_dev == n_adcs) and
+                                                  tai_spread_ns <= max_tai_spread_ns
 
         ``wvfm`` datatype::
 
-            samples     i2(n_adc,n_channels,n_samples), sample 10-bit ADC value (lowest 6 bits are not used)
-            clipped     ?(n_adc,n_channels),            boolean indicator if any samples are saturated
-            corrupted   ?(n_adc,n_channels),            True if any raw sample is not a multiple of 4 (see above)
-            repaired    ?(n_adc,n_channels),            True if the samples were rebuilt (repair_corrupted: True)
+            samples     i2(n_adcs,n_channels,n_samples)  raw samples: 14-bit ADC code x 4 (2 lowest bits 0)
+            clipped     ?(n_adcs,n_channels)             True if any |sample| >= 32764 (saturation), after the repair
+            corrupted   ?(n_adcs,n_channels)             True if any raw sample is not a multiple of 4 (see above)
+            repaired    ?(n_adcs,n_channels)             True if the samples were rebuilt (repair_corrupted: True)
     '''
     defaults = dict(
         n_adcs = 8,
         n_channels = 64,
         batch_size = 64,
-        sync_channel = 0,
-        sync_threshold = 40000,
-        sync_buffer = 200,
         clock_timestamp_factor = 1.0,
-        utime_ms_window = 1000,
-        tai_ns_window = 1000,
         rwm_channel = [],
         rwm_threshold = 10000,
         max_tai_spread_ns = 32,
