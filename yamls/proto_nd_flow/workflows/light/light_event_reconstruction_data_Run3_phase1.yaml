@@ -1,5 +1,8 @@
 # Performs noise subtraction, deconvolution, and peak finding on raw light
 # waveforms
+#
+# Run 3, PHASE 1 ONLY: uses the SiPM gains of WaveformCalib_Run3_phase1.yaml, valid for the light-readout
+# configuration MOAS_20261019_160953 (runs up to 1913). Not for run 1920 on (LCM VGA changed) or phase 2.
 
 flow:
   source: 'light/events'
@@ -31,7 +34,8 @@ wvfm_align:
   !include yamls/proto_nd_flow/reco/light/WaveformAlign.yaml
 
 wvfm_calib:
-  !include yamls/proto_nd_flow/reco/light/WaveformCalib.yaml
+  # SiPM gains for run 3 phase 1 only (MOAS_20261019_160953, runs <= 1913); see the header of the file
+  !include yamls/proto_nd_flow/reco/light/WaveformCalib_Run3_phase1.yaml
 
 wvfm_sum:
   !include yamls/proto_nd_flow/reco/light/WaveformSum.yaml
