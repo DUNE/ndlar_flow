@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+from collections import defaultdict
 import itertools
 import warnings
 from typing import Optional
@@ -284,6 +285,92 @@ def get_lineup_shifts(packets, abs_ticks):
     # shift it by -1 s. io_groups that agree with the majority are not returned (no shift)
     base = mode(list(extra.values()))
     return {g: -(v - base) * rollover for g, v in extra.items() if v != base}
+
+
+def get_makeup_syncs(packets, abs_ticks, distance_cut=5000):
+    '''
+        Return, for each io group, a set of packet indices at which to insert a
+        sync to make up for one that was dropped due to data loss.
+    '''
+    rollover = resources['RunData'].rollover_ticks
+    is_sync = (packets['packet_type'] == 6) & (packets['trigger_type'] == 83)
+
+    syncs = {}
+    for iog in np.unique(packets['io_group']):
+        idx = np.where(packets['io_group'] == iog)[0]  # positions of this io_group's packets
+        sel = idx[is_sync[idx]]                        # positions of its SYNCs
+        if len(sel):
+            count = (abs_ticks[sel] - packets['timestamp'][sel].astype('i8') % rollover) // rollover
+            syncs[int(iog)] = (sel, count)
+    if not syncs:
+        return {}
+
+    def mode(a):
+        v, c = np.unique(np.asarray(a), return_counts=True)
+        return int(v[np.argmax(c)])
+
+    ref = max(syncs, key=lambda g: len(syncs[g][0]))
+    r_where, r_count = syncs[ref]
+
+    extra, js = {}, {}
+    for g, (where, count) in syncs.items():
+        # For each SYNC of g, find the reference SYNC nearest in position in the buffer
+        # (position, not time: assumes SYNCs of the same pulse are written close together)
+        if len(r_where) > 1:
+            # searchsorted: first reference SYNC at or after it; then take the one before
+            # instead if that is closer
+            j = np.clip(np.searchsorted(r_where, where), 1, len(r_where) - 1)
+            j = j - (np.abs(r_where[j - 1] - where) < np.abs(r_where[j] - where))
+        else:
+            j = np.zeros(len(where), int)
+        # Most common difference, so that one bad match does not decide (0 for the reference)
+        extra[g] = mode(count - r_count[j])
+        js[g] = j
+
+    anti_ref = min(syncs, key=lambda g: len(syncs[g][0]))
+    if anti_ref == ref:
+        # All io groups have same number of syncs
+        return {}
+    other_gs = [g for g in syncs if g != anti_ref]
+
+    synced_js = []
+
+    anti_where = syncs[anti_ref][0]
+    for i in range(len(anti_where)):
+        j = js[anti_ref][i]
+        if not all(j in js[g] for g in syncs):
+            continue
+        distances = []
+        for g in other_gs:
+            k = next(k for k in range(len(js[g])) if js[g][k] == j)
+            distances.append(abs(syncs[g][0][k] - anti_where[i]))
+        if all(d < distance_cut for d in distances):
+            synced_js.append(j)
+
+    result = defaultdict(list)
+    for idx, j in enumerate(synced_js):
+        for g in syncs:
+            if g == ref:
+                continue
+            k = next(k for k in range(len(js[g])) if js[g][k] == j)
+            count = syncs[g][1]
+            if count[k] < r_count[j]:
+                nsync = r_count[j] - count[k]
+                # if k == 0:
+                #     midpt = int(where[k] / 2)
+                # # elif k == len(count) - 1:
+                # #     midpt = int((where[k] + len(packets)-1) / 2)
+                # else:
+                #     midpt = int((where[k]))
+                if idx == 0:
+                    midpt = int(r_where[j] / 2)
+                else:
+                    midpt = int((r_where[j] + r_where[j-1]) / 2)
+                result[g].append((midpt, nsync))
+
+    print('MAKEUP SYNCS:')
+    print(result)
+    return result
 
 
 def maybe_insert_unix_ts(packets):
