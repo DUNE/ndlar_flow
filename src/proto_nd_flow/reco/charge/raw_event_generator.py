@@ -596,10 +596,11 @@ class RawEventGenerator(H5FlowGenerator):
 
         rollover = resources['RunData'].rollover_ticks
         makeup_syncs = get_makeup_syncs(packets, abs_ticks)
-        for iog, (where, nsync) in makeup_syncs.items():
-            mask = packets['io_group'] == iog
-            mask[:where] = False
-            abs_ticks[mask] += nsync * rollover
+        for iog in makeup_syncs:
+            for where, nsync in makeup_syncs[iog]:
+                mask = packets['io_group'] == iog
+                mask[:where] = False
+                abs_ticks[mask] += nsync * rollover
 
         unix_ts = self.anchor_unix_ts + ((abs_ticks + pps_delay) // 1E7)
         return unix_ts, unix_ts_usec, abs_ticks
