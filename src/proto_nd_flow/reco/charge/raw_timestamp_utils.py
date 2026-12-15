@@ -331,9 +331,9 @@ def get_makeup_syncs(packets, abs_ticks, distance_cut=3000):
         js[g] = j
 
     anti_ref = min(syncs, key=lambda g: len(syncs[g][0]))
-    if anti_ref == ref:
-        # All io groups have same number of syncs
-        return {}
+    # if anti_ref == ref:
+    #     # All io groups have same number of syncs
+    #     return {}
     other_gs = [g for g in syncs if g != anti_ref]
 
     synced_js = []
