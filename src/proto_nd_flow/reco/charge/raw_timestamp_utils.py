@@ -290,7 +290,7 @@ def get_lineup_shifts(packets, abs_ticks):
     print(result)
     return result
 
-def get_makeup_syncs(packets, abs_ticks, distance_cut=10000, flank_cut=1):
+def get_makeup_syncs(packets, abs_ticks, distance_cut=10000, flank_cut=2):
     '''
         Return, for each io group, a set of packet indices at which to insert a
         sync to make up for one that was dropped due to data loss.
