@@ -315,7 +315,7 @@ def get_makeup_syncs(packets, abs_ticks, distance_cut=3000):
     ref = max(syncs, key=lambda g: len(syncs[g][0]))
     r_where, r_count = syncs[ref]
 
-    extra, js = {}, {}
+    extra, js, deltas = {}, {}, {}
     for g, (where, count) in syncs.items():
         # For each SYNC of g, find the reference SYNC nearest in position in the buffer
         # (position, not time: assumes SYNCs of the same pulse are written close together)
@@ -329,6 +329,14 @@ def get_makeup_syncs(packets, abs_ticks, distance_cut=3000):
         # Most common difference, so that one bad match does not decide (0 for the reference)
         extra[g] = mode(count - r_count[j])
         js[g] = j
+        deltas[g] = where - r_where[j]
+
+    print({g: len(syncs[g][0])} for g in syncs)
+    print()
+    print(syncs)
+    print()
+    print(deltas)
+    print()
 
     anti_ref = min(syncs, key=lambda g: len(syncs[g][0]))
     # if anti_ref == ref:
