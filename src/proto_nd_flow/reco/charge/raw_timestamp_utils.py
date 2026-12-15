@@ -331,7 +331,7 @@ def get_makeup_syncs(packets, abs_ticks, distance_cut=3000):
         js[g] = j
         deltas[g] = where - r_where[j]
 
-    print({g: len(syncs[g][0])} for g in syncs)
+    print({g: len(syncs[g][0]) for g in syncs})
     print()
     print(syncs)
     print()
@@ -357,6 +357,9 @@ def get_makeup_syncs(packets, abs_ticks, distance_cut=3000):
             distances.append(abs(syncs[g][0][k] - anti_where[i]))
         if all(d < distance_cut for d in distances):
             synced_js.append(j)
+
+    print(synced_js)
+    print()
 
     result = defaultdict(list)
     for idx, j in enumerate(synced_js):
