@@ -290,7 +290,7 @@ def get_lineup_shifts(packets, abs_ticks):
     print(result)
     return result
 
-def get_makeup_syncs(packets, abs_ticks, distance_cut=5000):
+def get_makeup_syncs(packets, abs_ticks, distance_cut=3000, flank_cut=2):
     '''
         Return, for each io group, a set of packet indices at which to insert a
         sync to make up for one that was dropped due to data loss.
@@ -363,8 +363,8 @@ def get_makeup_syncs(packets, abs_ticks, distance_cut=5000):
 
     synced_js0 = list(synced_js)
     synced_js = []
-    for j in synced_js0[1:-1]:
-        if all(jj in synced_js0 for jj in range(j-1, j+2)):
+    for j in synced_js0[flank_cut:-flank_cut]:
+        if all(jj in synced_js0 for jj in range(j-flank_cut, j+flank_cut+1)):
             synced_js.append(j)
 
     print([int(j) for j in synced_js])
