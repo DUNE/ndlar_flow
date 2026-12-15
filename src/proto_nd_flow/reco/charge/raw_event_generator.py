@@ -586,8 +586,8 @@ class RawEventGenerator(H5FlowGenerator):
         # line-up: the same pulse gets the same SYNC count on every io_group.
         # abs_ticks fixes this buffer, and last_offsets (the offset each
         # io_group reached so far) carries the shift into all later buffers
-        lineup_shifts = get_lineup_shifts(packets, abs_ticks)
         if self.anchor_unix_ts is None:
+            lineup_shifts = get_lineup_shifts(packets, abs_ticks)
             for iog, shift in lineup_shifts.items():
                 abs_ticks[packets['io_group'] == iog] += shift
                 self.last_offsets[iog] += shift
