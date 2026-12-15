@@ -363,8 +363,8 @@ def get_makeup_syncs(packets, abs_ticks, distance_cut=3000):
 
     synced_js0 = list(synced_js)
     synced_js = []
-    for j in synced_js[2:-2]:
-        if all(jj in synced_js0 for jj in range(j-2, j+3)):
+    for j in synced_js[1:-1]:
+        if all(jj in synced_js0 for jj in range(j-1, j+2)):
             synced_js.append(j)
 
     result = defaultdict(list)
