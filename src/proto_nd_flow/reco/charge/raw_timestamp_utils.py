@@ -387,7 +387,7 @@ def get_makeup_syncs(packets, abs_ticks, distance_cut=3000):
                 else:
                     midpt = int((r_where[j] + r_where[j-1]) / 2)
                 result[g].append((midpt, nsync))
-                count[k+1:] += nsync
+                count[k:] += nsync
 
     print()
     print('MAKEUP SYNCS:')
