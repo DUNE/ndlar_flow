@@ -284,10 +284,13 @@ def get_lineup_shifts(packets, abs_ticks):
     # the odd one out. v - base = +1: g counted one SYNC too many, its hits are 1 s late, so
     # shift it by -1 s. io_groups that agree with the majority are not returned (no shift)
     base = mode(list(extra.values()))
-    return {g: -(v - base) * rollover for g, v in extra.items() if v != base}
+    result = {g: -(v - base) * rollover for g, v in extra.items() if v != base}
+    print()
+    print('LINEUP SYNCS:')
+    print(result)
+    return result
 
-
-def get_makeup_syncs(packets, abs_ticks, distance_cut=5000):
+def get_makeup_syncs(packets, abs_ticks, distance_cut=1000):
     '''
         Return, for each io group, a set of packet indices at which to insert a
         sync to make up for one that was dropped due to data loss.
@@ -368,6 +371,7 @@ def get_makeup_syncs(packets, abs_ticks, distance_cut=5000):
                     midpt = int((r_where[j] + r_where[j-1]) / 2)
                 result[g].append((midpt, nsync))
 
+    print()
     print('MAKEUP SYNCS:')
     print(result)
     return result
