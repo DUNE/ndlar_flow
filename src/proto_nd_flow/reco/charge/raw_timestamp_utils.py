@@ -358,7 +358,7 @@ def get_makeup_syncs(packets, abs_ticks, distance_cut=3000):
         if all(d < distance_cut for d in distances):
             synced_js.append(j)
 
-    print(synced_js)
+    print([int(j) for j in synced_js])
     print()
 
     result = defaultdict(list)
@@ -384,7 +384,7 @@ def get_makeup_syncs(packets, abs_ticks, distance_cut=3000):
 
     print()
     print('MAKEUP SYNCS:')
-    print(result)
+    print(dict(result))
     return result
 
 
