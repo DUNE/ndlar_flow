@@ -317,7 +317,10 @@ def get_makeup_syncs(packets, abs_ticks, distance_cut=7000, flank_cut=1, early_e
     i = 0
 
     while i < len(order):
-        ref = list(lengths.keys())[order[i]]
+        # ref = list(lengths.keys())[order[i]]
+        ref = max(syncs, key=lambda g: len(syncs[g][0]))
+        if ref == 6:
+            ref = list(lengths.keys())[order[1]]
         r_where, r_count = syncs[ref]
         extra, js, deltas = {}, {}, {}
 
