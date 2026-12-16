@@ -336,12 +336,13 @@ def get_makeup_syncs(packets, abs_ticks, distance_cut=7000, flank_cut=1, early_e
             js[g] = j
             deltas[g] = where - r_where[j]
 
-        med_delta = np.median([np.median(deltas[g]) for g in syncs if g != ref])
-        if med_delta > -10000:
-            break
+        break
+        # med_delta = np.median([np.median(deltas[g]) for g in syncs if g != ref])
+        # if med_delta > -10000:
+        #     break
 
-        i += 1
-        continue
+        # i += 1
+        # continue
 
     print({g: len(syncs[g][0]) for g in syncs})
     print()
