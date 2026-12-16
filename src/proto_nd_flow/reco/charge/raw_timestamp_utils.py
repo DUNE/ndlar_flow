@@ -312,24 +312,36 @@ def get_makeup_syncs(packets, abs_ticks, distance_cut=7000, flank_cut=1, early_e
         v, c = np.unique(np.asarray(a), return_counts=True)
         return int(v[np.argmax(c)])
 
-    ref = max(syncs, key=lambda g: len(syncs[g][0]))
-    r_where, r_count = syncs[ref]
+    lengths = {g: len(syncs[g][0]) for g in syncs}
+    order = np.argsort(list(lengths.values()), descending=True)
+    i = 0
 
-    extra, js, deltas = {}, {}, {}
-    for g, (where, count) in syncs.items():
-        # For each SYNC of g, find the reference SYNC nearest in position in the buffer
-        # (position, not time: assumes SYNCs of the same pulse are written close together)
-        if len(r_where) > 1:
-            # searchsorted: first reference SYNC at or after it; then take the one before
-            # instead if that is closer
-            j = np.clip(np.searchsorted(r_where, where), 1, len(r_where) - 1)
-            j = j - (np.abs(r_where[j - 1] - where) < np.abs(r_where[j] - where))
-        else:
-            j = np.zeros(len(where), int)
-        # Most common difference, so that one bad match does not decide (0 for the reference)
-        extra[g] = mode(count - r_count[j])
-        js[g] = j
-        deltas[g] = where - r_where[j]
+    while i < len(order):
+        ref = list(lengths.keys())[order[i]]
+        r_where, r_count = syncs[ref]
+        extra, js, deltas = {}, {}, {}
+
+        for g, (where, count) in syncs.items():
+            # For each SYNC of g, find the reference SYNC nearest in position in the buffer
+            # (position, not time: assumes SYNCs of the same pulse are written close together)
+            if len(r_where) > 1:
+                # searchsorted: first reference SYNC at or after it; then take the one before
+                # instead if that is closer
+                j = np.clip(np.searchsorted(r_where, where), 1, len(r_where) - 1)
+                j = j - (np.abs(r_where[j - 1] - where) < np.abs(r_where[j] - where))
+            else:
+                j = np.zeros(len(where), int)
+            # Most common difference, so that one bad match does not decide (0 for the reference)
+            extra[g] = mode(count - r_count[j])
+            js[g] = j
+            deltas[g] = where - r_where[j]
+
+        med_delta = np.median([np.median(deltas[g]) for g in syncs if g != ref])
+        if med_delta > -10000:
+            break
+
+        i += 1
+        continue
 
     print({g: len(syncs[g][0]) for g in syncs})
     print()
