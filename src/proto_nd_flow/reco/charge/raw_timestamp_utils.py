@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+from collections import defaultdict
 import itertools
 import warnings
 from typing import Optional
@@ -39,7 +40,7 @@ def get_unix_ts_usec(packets: npt.NDArray[np.void],
     return all_unix_ts_usec
 
 
-def unroll_timestamps(packets: np.ndarray, last_offsets) \
+def unroll_timestamps(packets: np.ndarray, last_offsets, sync_sums) \
         -> tuple[np.ndarray, dict]:
     '''
         Calculates "unrolled" timestamps for an array of packets. The
@@ -50,6 +51,8 @@ def unroll_timestamps(packets: np.ndarray, last_offsets) \
         the LArPix timestamp of the SYNC to the nearest rollover_ticks,
         which takes care of the case when a SYNC is missed by the PACMAN.
         Each IO group is treated independently here.
+        ``sync_sums`` (io_group => float) carries each io_group's running total
+        of SYNC timestamps from one buffer to the next.
     '''
     rollover_ticks = resources['RunData'].rollover_ticks
     data_packet_type = resources['RunData'].data_packet_type
@@ -64,10 +67,17 @@ def unroll_timestamps(packets: np.ndarray, last_offsets) \
         sync_ts = np.zeros_like(offsets)
         # Replace 0 with ~1E7 at each SYNC; ~2E7 if PACMAN missed prev SYNC
         # (assuming rollover_ticks is 1E7)
-        sync_ts[sync_mask] = packets[sync_mask]['timestamp']
-        # And round to the nearest 1E7 to prevent clock drift
-        sync_ts[sync_mask] = (np.round(sync_ts[sync_mask] / rollover_ticks)
-                                * rollover_ticks)
+        # Round the running total, not each SYNC: a burst of short SYNCs
+        # (e.g. during configuration) that add up to one second must still
+        # count as one second. Rounding the total also prevents clock drift.
+        if sync_mask.any():
+            total = sync_sums[io_group] + np.cumsum(
+                packets[sync_mask]['timestamp'].astype('f8'))
+            before = np.r_[sync_sums[io_group], total[:-1]]
+            sync_ts[sync_mask] = ((np.round(total / rollover_ticks)
+                                   - np.round(before / rollover_ticks))
+                                  * rollover_ticks).astype('i8')
+            sync_sums[io_group] = float(total[-1])
 
         # Now get the cumulative sum of all _preceding_ increments
         # (subtracting sync_ts[mask] => "preceding")
@@ -191,6 +201,219 @@ def get_anchor_unix_ts(packets,
     return anchor
 
 
+def get_start_unix_ts(packets, abs_ticks, pps_delay):
+    '''
+        Unix second of the file's start (the second where the SYNC count N is 0).
+        Use all packets of a iogroup to vote on the first second to avoid using the unreliable packets at the start
+        Then take majority vote across all iogroups 
+    '''
+    rollover = resources['RunData'].rollover_ticks
+    is_ts = packets['packet_type'] == 4
+    result = {}
+    for iog in np.unique(packets['io_group']):
+        idx = np.where(packets['io_group'] == iog)[0]
+        ts = is_ts[idx]
+        # position of the last timestamp packet up to each packet of this io_group
+        pos = np.maximum.accumulate(np.where(ts, np.arange(len(idx)), -1))
+        use = (pos >= 0) & ~ts
+        if not use.any():
+            continue
+        label = packets['timestamp'][idx][pos[use]].astype('i8')
+        sec = np.floor((abs_ticks[idx][use] + pps_delay) / rollover).astype('i8')
+        vals, counts = np.unique(label - sec, return_counts=True)
+        result[int(iog)] = int(vals[np.argmax(counts)])
+
+    values, counts = np.unique(list(result.values()), return_counts=True)
+    start = int(values[np.argmax(counts)])
+    if len(values) > 1:
+        warnings.warn(f'get_start_unix_ts: io_groups disagree {result}; using the majority {start}')
+    return start
+
+
+def get_lineup_shifts(packets, abs_ticks):
+    '''
+        Ticks to add to each io_group so that the same pulse gets the same SYNC count on every
+        io_group. Each io_group's count is compared with a ruler io_group
+        (the one with most SYNCs) at the nearest SYNC in the buffer; the shift is
+        relative to the most common difference over all io_groups, so the majority decides.
+    '''
+    rollover = resources['RunData'].rollover_ticks
+    is_sync = (packets['packet_type'] == 6) & (packets['trigger_type'] == 83)
+
+    # Step 1: each io_group's SYNC count at each of its SYNCs.
+    # io_group => (positions of its SYNCs in the buffer, SYNC count at each)
+    syncs = {}
+    for iog in np.unique(packets['io_group']):
+        idx = np.where(packets['io_group'] == iog)[0]  # positions of this io_group's packets
+        sel = idx[is_sync[idx]]                        # positions of its SYNCs
+        if len(sel):
+            # For a SYNC, abs_ticks = (raw timestamp % rollover) + offset. Take away the
+            # raw timestamp and divide by the rollover: the number of seconds counted so far
+            count = (abs_ticks[sel] - packets['timestamp'][sel].astype('i8') % rollover) // rollover
+            syncs[int(iog)] = (sel, count)
+    # An io_group without a SYNC in this buffer is not in syncs, so it is never shifted
+    if not syncs:
+        return {}
+
+    def mode(a):
+        # Most common value (on a tie, the lowest)
+        v, c = np.unique(np.asarray(a), return_counts=True)
+        return int(v[np.argmax(c)])
+
+    # Step 2: choose a reference io_group to compare with: the one with most SYNCs (on a tie,
+    # the lowest io_group). It is only a ruler, not assumed to be right: step 4 decides that
+    ref = max(syncs, key=lambda g: len(syncs[g][0]))
+    r_where, r_count = syncs[ref]
+
+    # Step 3: how many more SYNCs each io_group has counted than the reference
+    extra = {}
+    for g, (where, count) in syncs.items():
+        # For each SYNC of g, find the reference SYNC nearest in position in the buffer
+        # (position, not time: assumes SYNCs of the same pulse are written close together)
+        if len(r_where) > 1:
+            # searchsorted: first reference SYNC at or after it; then take the one before
+            # instead if that is closer
+            j = np.clip(np.searchsorted(r_where, where), 1, len(r_where) - 1)
+            j = j - (np.abs(r_where[j - 1] - where) < np.abs(r_where[j] - where))
+        else:
+            j = np.zeros(len(where), int)
+        # Most common difference, so that one bad match does not decide (0 for the reference)
+        extra[g] = mode(count - r_count[j])
+
+    # Step 4: the difference most io_groups have is taken as right, even if the reference is
+    # the odd one out. v - base = +1: g counted one SYNC too many, its hits are 1 s late, so
+    # shift it by -1 s. io_groups that agree with the majority are not returned (no shift)
+    base = mode(list(extra.values()))
+    result = {g: -(v - base) * rollover for g, v in extra.items() if v != base}
+    print()
+    print('LINEUP SYNCS:')
+    print(result)
+    return result
+
+def get_makeup_syncs(packets, abs_ticks, distance_cut=5000, flank_cut=2, early_exit=False):
+    '''
+        Return, for each io group, a set of packet indices at which to insert a
+        sync to make up for one that was dropped due to data loss.
+    '''
+    rollover = resources['RunData'].rollover_ticks
+    is_sync = (packets['packet_type'] == 6) & (packets['trigger_type'] == 83)
+
+    syncs = {}
+    for iog in np.unique(packets['io_group']):
+        idx = np.where(packets['io_group'] == iog)[0]  # positions of this io_group's packets
+        sel = idx[is_sync[idx]]                        # positions of its SYNCs
+        if len(sel):
+            count = (abs_ticks[sel] - packets['timestamp'][sel].astype('i8') % rollover) // rollover
+            syncs[int(iog)] = (sel, count)
+    if not syncs:
+        return {}
+
+    def mode(a):
+        v, c = np.unique(np.asarray(a), return_counts=True)
+        return int(v[np.argmax(c)])
+
+    lengths = {g: len(syncs[g][0]) for g in syncs}
+    order = np.argsort(list(lengths.values()), descending=True)
+    i = 0
+
+    while i < len(order):
+        # ref = list(lengths.keys())[order[i]]
+        ref = max(syncs, key=lambda g: len(syncs[g][0]))
+        if ref == 6:
+            ref = list(lengths.keys())[order[1]]
+        r_where, r_count = syncs[ref]
+        extra, js, deltas = {}, {}, {}
+
+        for g, (where, count) in syncs.items():
+            # For each SYNC of g, find the reference SYNC nearest in position in the buffer
+            # (position, not time: assumes SYNCs of the same pulse are written close together)
+            if len(r_where) > 1:
+                # searchsorted: first reference SYNC at or after it; then take the one before
+                # instead if that is closer
+                j = np.clip(np.searchsorted(r_where, where), 1, len(r_where) - 1)
+                j = j - (np.abs(r_where[j - 1] - where) < np.abs(r_where[j] - where))
+            else:
+                j = np.zeros(len(where), int)
+            # Most common difference, so that one bad match does not decide (0 for the reference)
+            extra[g] = mode(count - r_count[j])
+            js[g] = j
+            deltas[g] = where - r_where[j]
+
+        break
+        # med_delta = np.median([np.median(deltas[g]) for g in syncs if g != ref])
+        # if med_delta > -10000:
+        #     break
+
+        # i += 1
+        # continue
+
+    print({g: len(syncs[g][0]) for g in syncs})
+    print()
+    print(syncs)
+    print()
+    print(deltas)
+    print()
+
+    anti_ref = min(syncs, key=lambda g: len(syncs[g][0]))
+    if early_exit and anti_ref == ref:
+        # All io groups have same number of syncs
+        return {}
+    other_gs = [g for g in syncs if g != anti_ref]
+
+    synced_js = []
+
+    anti_where = syncs[anti_ref][0]
+    for i in range(len(anti_where)):
+        j = js[anti_ref][i]
+        if not all(j in js[g] for g in syncs):
+            continue
+        distances = []
+        for g in other_gs:
+            k = next(k for k in range(len(js[g])) if js[g][k] == j)
+            distances.append(abs(syncs[g][0][k] - anti_where[i]))
+        if all(d < distance_cut for d in distances):
+            synced_js.append(j)
+
+    print([int(j) for j in synced_js])
+    print()
+
+    synced_js0 = list(synced_js)
+    synced_js = []
+    for j in synced_js0[flank_cut:-flank_cut]:
+        if all(jj in synced_js0 for jj in range(j-flank_cut, j+flank_cut+1)):
+            synced_js.append(j)
+
+    print([int(j) for j in synced_js])
+    print()
+
+    result = defaultdict(list)
+    for idx, j in enumerate(synced_js):
+        for g in syncs:
+            if g == ref:
+                continue
+            k = next(k for k in range(len(js[g])) if js[g][k] == j)
+            count = syncs[g][1]
+            if count[k] < r_count[j]:
+                nsync = r_count[j] - count[k]
+                # if k == 0:
+                #     midpt = int(where[k] / 2)
+                # # elif k == len(count) - 1:
+                # #     midpt = int((where[k] + len(packets)-1) / 2)
+                # else:
+                #     midpt = int((where[k]))
+                if idx == 0:
+                    midpt = int(r_where[j] / 2)
+                else:
+                    midpt = int((r_where[j] + r_where[j-1]) / 2)
+                result[g].append((midpt, nsync))
+                count[k:] += nsync
+
+    print()
+    print('MAKEUP SYNCS:')
+    print(dict(result))
+    return result
+
+
 def maybe_insert_unix_ts(packets):
     if packets[0]['packet_type'] == 4:
         return packets
@@ -198,6 +421,12 @@ def maybe_insert_unix_ts(packets):
     for p in packets:
         if p['io_group'] == iog and p['packet_type'] == 4:
             return np.insert(packets, [0], p)
+    # Use another io_group if this iogroup has no timestamp packet
+    other = np.where(packets['packet_type'] == 4)[0]
+    if len(other):
+        warnings.warn(f'No timestamp packet for io_group {iog} in this buffer; '
+                      f'using one from io_group {packets[other[0]]["io_group"]}')
+        return np.insert(packets, [0], packets[other[0]])
     raise RuntimeError(f'Could not find timestamp packet for io_group {iog}')
 
 

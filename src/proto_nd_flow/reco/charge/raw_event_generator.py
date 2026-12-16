@@ -17,7 +17,7 @@ from .raw_event_builder import *
 from .pps_delay_extractor import PPSDelayExtractor
 from .raw_timestamp_utils import (
     add_timestamp_packets, clear_timestamp_high_bit,
-    get_anchor_unix_ts, get_unix_timestamps,
+    get_start_unix_ts, get_lineup_shifts, get_makeup_syncs,
     get_unix_ts_usec, get_event_unix_ts,
     maybe_insert_unix_ts, unroll_timestamps)
 import proto_nd_flow.util.units as units
@@ -152,6 +152,7 @@ class RawEventGenerator(H5FlowGenerator):
         self.slices = [slice(st, st + self.buffer_size) for st in range(self.start_position + self.rank * self.buffer_size, self.end_position, self.size * self.buffer_size)]
         self.iteration = 0
         self.last_offsets = defaultdict(lambda: 0) # iog => 1E7 * num_rollovers
+        self.sync_sums = defaultdict(float) # iog => running total of SYNC timestamps
 
         if self.pps_delay_extractor_enabled:
             self.delay_extractor = PPSDelayExtractor(**params)
@@ -453,12 +454,6 @@ class RawEventGenerator(H5FlowGenerator):
         if self.delay_extractor is not None:
             self.delay_extractor.update(packet_buffer)
 
-        if self.anchor_unix_ts is None:
-            packet_msg_unix_ts = get_unix_timestamps(packet_buffer)
-            self.anchor_unix_ts = get_anchor_unix_ts(
-                packet_buffer, packet_msg_unix_ts,
-                self.delay_extractor)
-
         unix_ts, unix_ts_usec, abs_ticks = self.get_timestamps(packet_buffer)
 
         # run event builder
@@ -574,11 +569,38 @@ class RawEventGenerator(H5FlowGenerator):
     def get_timestamps(self, packets):
         if self.delay_extractor is not None:
             pps_delays = self.delay_extractor.data
-            pps_delay = np.median(pps_delays['delay_ticks'])
+            if len(pps_delays) == 0:
+                # no PPS delay measured yet: needs hits near a change of second,
+                # which files with (almost) no hits (e.g. during configuration) lack
+                warnings.warn('no PPS delay measured yet; using 0')
+                pps_delays = None
+                pps_delay = 0
+            else:
+                pps_delay = np.median(pps_delays['delay_ticks'])
         else:
             pps_delays = None
             pps_delay = 0
         unix_ts_usec = get_unix_ts_usec(packets, pps_delays)
-        abs_ticks, self.last_offsets = unroll_timestamps(packets, self.last_offsets)
+        abs_ticks, self.last_offsets = unroll_timestamps(packets, self.last_offsets, self.sync_sums)
+
+        # line-up: the same pulse gets the same SYNC count on every io_group.
+        # abs_ticks fixes this buffer, and last_offsets (the offset each
+        # io_group reached so far) carries the shift into all later buffers
+        if self.anchor_unix_ts is None:
+            lineup_shifts = get_lineup_shifts(packets, abs_ticks)
+            for iog, shift in lineup_shifts.items():
+                abs_ticks[packets['io_group'] == iog] += shift
+                self.last_offsets[iog] += shift
+            # start second from all packets of the first buffer
+            self.anchor_unix_ts = get_start_unix_ts(packets, abs_ticks, pps_delay)
+
+        rollover = resources['RunData'].rollover_ticks
+        makeup_syncs = get_makeup_syncs(packets, abs_ticks)
+        for iog in makeup_syncs:
+            for where, nsync in makeup_syncs[iog]:
+                mask = packets['io_group'] == iog
+                mask[:where] = False
+                abs_ticks[mask] += nsync * rollover
+
         unix_ts = self.anchor_unix_ts + ((abs_ticks + pps_delay) // 1E7)
         return unix_ts, unix_ts_usec, abs_ticks
