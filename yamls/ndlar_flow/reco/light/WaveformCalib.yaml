@@ -15,7 +15,7 @@ params:
   crms_dset_name: 'light/cwvfm_rms'
 
   gain_mc:
-    default: 0.022857
+    default: 0.0022857
 
   thresh_mc:
     default: 0.0000e+00
