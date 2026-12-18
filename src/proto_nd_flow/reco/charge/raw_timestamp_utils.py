@@ -290,7 +290,7 @@ def get_lineup_shifts(packets, abs_ticks):
     print(result)
     return result
 
-def get_makeup_syncs(packets, abs_ticks, distance_cut=5000, flank_cut=2, early_exit=False):
+def get_makeup_syncs(packets, abs_ticks, distance_cut=5000, flank_cut=2, early_exit=False, shitty_iogs=[6, 7]):
     '''
         Return, for each io group, a set of packet indices at which to insert a
         sync to make up for one that was dropped due to data loss.
@@ -317,10 +317,11 @@ def get_makeup_syncs(packets, abs_ticks, distance_cut=5000, flank_cut=2, early_e
     i = 0
 
     while i < len(order):
-        # ref = list(lengths.keys())[order[i]]
-        ref = max(syncs, key=lambda g: len(syncs[g][0]))
-        if ref == 6:
-            ref = list(lengths.keys())[order[1]]
+        ref = list(lengths.keys())[order[i]]
+        # ref = max(syncs, key=lambda g: len(syncs[g][0]))
+        if ref in shitty_iogs:
+            i += 1
+            continue
         r_where, r_count = syncs[ref]
         extra, js, deltas = {}, {}, {}
 

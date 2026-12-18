@@ -595,12 +595,14 @@ class RawEventGenerator(H5FlowGenerator):
             self.anchor_unix_ts = get_start_unix_ts(packets, abs_ticks, pps_delay)
 
         rollover = resources['RunData'].rollover_ticks
-        makeup_syncs = get_makeup_syncs(packets, abs_ticks)
-        for iog in makeup_syncs:
-            for where, nsync in makeup_syncs[iog]:
-                mask = packets['io_group'] == iog
-                mask[:where] = False
-                abs_ticks[mask] += nsync * rollover
+
+        if 1720461600 < self.anchor_unix_ts < 1720573200: # :`(
+            makeup_syncs = get_makeup_syncs(packets, abs_ticks)
+            for iog in makeup_syncs:
+                for where, nsync in makeup_syncs[iog]:
+                    mask = packets['io_group'] == iog
+                    mask[:where] = False
+                    abs_ticks[mask] += nsync * rollover
 
         unix_ts = self.anchor_unix_ts + ((abs_ticks + pps_delay) // 1E7)
         return unix_ts, unix_ts_usec, abs_ticks
