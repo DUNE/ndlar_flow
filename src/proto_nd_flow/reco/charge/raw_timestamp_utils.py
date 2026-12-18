@@ -194,6 +194,8 @@ def get_anchor_unix_ts(packets,
 def maybe_insert_unix_ts(packets, is_mc):
     if packets[0]['packet_type'] == 4:
         return packets
+    if is_mc:
+        warnings.warn(f'maybe_insert_unix_ts: MC file does not start with a timestamp packet')
     iog = 0 if is_mc else packets[0]['io_group']
     for p in packets:
         if p['io_group'] == iog and p['packet_type'] == 4:
