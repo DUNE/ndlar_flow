@@ -29,8 +29,8 @@ params:
   hit_ref: True
 
   # configuration parameters
-  pedestal_mv: 580.0
-  vref_mv: 1568.0 #M0-like: 1300 #2x2: 1568.0
-  vcm_mv: 478.1 #M0-like:288 #478.0 #2x2: 478.1
-  adc_counts: 256
-  gain: 4.522 #datasheet: 4 #measurement(?): 4.522
+  pedestal_mv: 979
+  vref_mv: 2598
+  vcm_mv: 550
+  adc_counts: 1023
+  gain: 4.000                   # mV/ke-
