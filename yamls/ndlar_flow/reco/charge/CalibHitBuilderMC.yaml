@@ -36,4 +36,4 @@ params:
   gain: 4.000                   # mV/ke-
 
   pedestal_file: '/global/cfs/cdirs/dune/www/data/2x2/simulation/larndsim_data/pedestals/pedestals_ndlar_nov2026.json'
-  # gain_file: '/global/cfs/cdirs/dune/www/data/2x2/simulation/larndsim_data/gains/gains_ndlar_nov2026.json'
+  gain_file: '/global/cfs/cdirs/dune/www/data/2x2/simulation/larndsim_data/gains/gains_ndlar_nov2026.json'
