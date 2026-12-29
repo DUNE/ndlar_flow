@@ -191,15 +191,31 @@ def get_anchor_unix_ts(packets,
     return anchor
 
 
-def maybe_insert_unix_ts(packets, is_mc):
+def maybe_insert_unix_ts(packets: npt.NDArray[np.void],
+                         is_mc: bool) \
+                         -> tuple[npt.NDArray[np.void], bool]:
+    """Ensures the packet array starts with a unix timestamp packet.
+
+    Returns packets itself if it already starts with a timestamp;
+    otherwise returns a new packet array with an inserted timestamp.
+
+    Args:
+        packets: Array of packets to check/modify.
+        is_mc: Whether the packets come from an MC file.
+
+    Returns:
+        A tuple of:
+            - The original or modified packet array.
+            - Whether a packet was inserted.
+    """
     if packets[0]['packet_type'] == 4:
-        return packets
+        return packets, False
     if is_mc:
         warnings.warn(f'maybe_insert_unix_ts: MC file does not start with a timestamp packet')
     iog = 0 if is_mc else packets[0]['io_group']
     for p in packets:
         if p['io_group'] == iog and p['packet_type'] == 4:
-            return np.insert(packets, [0], p)
+            return np.insert(packets, [0], p), True
     raise RuntimeError(f'Could not find timestamp packet for io_group {iog}')
 
 

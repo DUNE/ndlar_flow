@@ -443,10 +443,12 @@ class RawEventGenerator(H5FlowGenerator):
         mask = mask | (block['packet_type'] == 6)  # sync packets
 
         packet_buffer = np.copy(block[mask])
-        packet_buffer = maybe_insert_unix_ts(packet_buffer, self.is_mc)
+        packet_buffer, ts_inserted = maybe_insert_unix_ts(packet_buffer,
+                                                          self.is_mc)
         if self.is_mc:
             mc_assn = mc_assn[mask]
-            mc_assn = np.insert(mc_assn, [0], self.get_null_mc_assn())
+            if ts_inserted:
+                mc_assn = np.insert(mc_assn, [0], self.get_null_mc_assn())
 
         clear_timestamp_high_bit(packet_buffer)
         packet_buffer = self.maybe_cut_sync_noise(packet_buffer)
